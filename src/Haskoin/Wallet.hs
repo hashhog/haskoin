@@ -272,6 +272,8 @@ module Haskoin.Wallet
   , parseDescriptor
   , descriptorToText
   , descriptorToTextNet
+  , descriptorToPublicTextNet
+  , walletHdDescriptors
   , deriveAddresses
   , addressToTextW
   , deriveScripts
@@ -339,6 +341,7 @@ import Crypto.Cipher.AES (AES256)
 import Crypto.Cipher.Types (BlockCipher(..), Cipher(..), cbcEncrypt, cbcDecrypt, makeIV, IV)
 import Crypto.Error (CryptoFailable(..))
 import Data.Time.Clock (UTCTime(..), NominalDiffTime, addUTCTime, getCurrentTime, diffUTCTime)
+import Data.Time.Clock.POSIX (POSIXTime, getPOSIXTime)
 import Data.Time.Calendar (Day(..))
 import qualified Crypto.KDF.PBKDF2 as PBKDF2
 import Crypto.Hash (SHA512(..))
@@ -3350,6 +3353,13 @@ data WalletState = WalletState
       --   @private_keys_enabled@.  Runtime-only (not yet persisted in the
       --   wallet snapshot; a restart reverts to True — acceptable because
       --   the watch-only address set itself persists via wsnAddresses).
+  , wsBlank        :: !(TVar Bool)
+      -- ^ True when the wallet was created with @createwallet ... blank=true@
+      --   (Core's WALLET_FLAG_BLANK_WALLET).  A blank wallet has no active
+      --   built-in HD descriptors until descriptors are imported.
+  , wsCreatedAt    :: !Word64
+      -- ^ UNIX epoch timestamp (seconds) recorded when this WalletState was
+      --   initialized; surfaced as @timestamp@ for built-in HD descriptors.
   }
 
 -- | Default PBKDF2 iterations for key derivation.
@@ -3558,6 +3568,8 @@ createWalletState w = do
   decryptedKey <- newTVarIO Nothing
   descriptors <- newTVarIO []
   privKeysEnabled <- newTVarIO True
+  blankVar <- newTVarIO False
+  createdAt <- (round :: POSIXTime -> Word64) <$> getPOSIXTime
   return WalletState
     { wsWallet = w
     , wsEncrypted = encrypted
@@ -3565,6 +3577,8 @@ createWalletState w = do
     , wsDecryptedKey = decryptedKey
     , wsDescriptors = descriptors
     , wsPrivateKeysEnabled = privKeysEnabled
+    , wsBlank = blankVar
+    , wsCreatedAt = createdAt
     }
 
 --------------------------------------------------------------------------------
@@ -6432,6 +6446,176 @@ descriptorToTextNet net desc = case desc of
       TapBranch l r    -> "{" <> tapTreeToTextNet n l <> "," <>
                           tapTreeToTextNet n r <> "}"
 
+-- | First 4 bytes of HASH160(compressed pubkey), for BIP-380 key-origin info.
+keyFingerprintBytes :: PubKey -> ByteString
+keyFingerprintBytes pk =
+  let Hash160 h = hash160 (serializePubKeyCompressed pk)
+  in BS.take 4 h
+
+-- | Split a BIP-32 derivation path at its last hardened component (>= 2^31).
+-- Returns @(hardenedPrefix, unhardenedSuffix)@.
+splitAtLastHardened :: [Word32] -> ([Word32], [Word32])
+splitAtLastHardened path =
+  let (revUnhardened, revHardened) = span (< 0x80000000) (reverse path)
+  in (reverse revHardened, reverse revUnhardened)
+
+-- | Convert a key expression containing private key material into its
+-- normalized public form (deriving to the last hardened step and recording
+-- key-origin info, matching Core's DescriptorImpl::ToNormalizedString).
+neuterKeyExpr :: KeyExpr -> KeyExpr
+neuterKeyExpr k = case k of
+  KeyLiteral pk -> KeyLiteral pk
+  KeyXPub xpub path range -> KeyXPub xpub path range
+  KeyWIF sk -> KeyLiteral (derivePubKeyFromPrivate sk)
+  KeyXPriv xprv path range ->
+    let (hardenedPrefix, unhardenedSuffix) = splitAtLastHardened path
+        derived = fromMaybe xprv (derivePathPriv xprv hardenedPrefix)
+        xpub    = toExtendedPubKey derived
+    in if null hardenedPrefix
+         then KeyXPub xpub unhardenedSuffix range
+         else
+           let fp = keyFingerprintBytes (derivePubKeyFromPrivate (ekKey xprv))
+           in KeyOrigin fp hardenedPrefix (KeyXPub xpub unhardenedSuffix range)
+  KeyOrigin fp origPath inner -> case inner of
+    KeyXPriv xprv path range ->
+      let (hardenedPrefix, unhardenedSuffix) = splitAtLastHardened path
+          derived = fromMaybe xprv (derivePathPriv xprv hardenedPrefix)
+          xpub    = toExtendedPubKey derived
+      in KeyOrigin fp (origPath ++ hardenedPrefix) (KeyXPub xpub unhardenedSuffix range)
+    _ -> KeyOrigin fp origPath (neuterKeyExpr inner)
+
+-- | Replace all private keys in a descriptor AST with their public equivalents.
+neuterDescriptor :: Descriptor -> Descriptor
+neuterDescriptor desc = case desc of
+  Pk key             -> Pk (neuterKeyExpr key)
+  Pkh key            -> Pkh (neuterKeyExpr key)
+  Wpkh key           -> Wpkh (neuterKeyExpr key)
+  Sh inner           -> Sh (neuterDescriptor inner)
+  Wsh inner          -> Wsh (neuterDescriptor inner)
+  Multi k keys       -> Multi k (map neuterKeyExpr keys)
+  SortedMulti k keys -> SortedMulti k (map neuterKeyExpr keys)
+  Rawtr key          -> Rawtr (neuterKeyExpr key)
+  Tr key mTree       -> Tr (neuterKeyExpr key) (neuterTapTree <$> mTree)
+  Addr addr          -> Addr addr
+  Raw script         -> Raw script
+  Combo key          -> Combo (neuterKeyExpr key)
+  where
+    neuterTapTree (TapLeaf d)     = TapLeaf (neuterDescriptor d)
+    neuterTapTree (TapBranch l r) = TapBranch (neuterTapTree l) (neuterTapTree r)
+
+-- | Network-aware descriptor serializer using Core's @h@ hardened marker and
+-- network-appropriate @xpub@/@tpub@/@xprv@/@tprv@/@addr()@ encodings.
+descriptorToTextNetH :: Network -> Descriptor -> Text
+descriptorToTextNetH net desc = case desc of
+  Pk key             -> "pk(" <> keyExprToTextNetH net key <> ")"
+  Pkh key            -> "pkh(" <> keyExprToTextNetH net key <> ")"
+  Wpkh key           -> "wpkh(" <> keyExprToTextNetH net key <> ")"
+  Sh inner           -> "sh(" <> descriptorToTextNetH net inner <> ")"
+  Wsh inner          -> "wsh(" <> descriptorToTextNetH net inner <> ")"
+  Multi k keys       -> "multi(" <> T.pack (show k) <> "," <>
+                        T.intercalate "," (map (keyExprToTextNetH net) keys) <> ")"
+  SortedMulti k keys -> "sortedmulti(" <> T.pack (show k) <> "," <>
+                        T.intercalate "," (map (keyExprToTextNetH net) keys) <> ")"
+  Rawtr key          -> "rawtr(" <> keyExprToXOnlyTextNetH net key <> ")"
+  Tr key Nothing     -> "tr(" <> keyExprToTextNetH net key <> ")"
+  Tr key (Just tree) -> "tr(" <> keyExprToTextNetH net key <> "," <>
+                        tapTreeToTextNetH net tree <> ")"
+  Addr addr          -> "addr(" <> addressToTextW net addr <> ")"
+  Raw script         -> "raw(" <> hexEncode' script <> ")"
+  Combo key          -> "combo(" <> keyExprToTextNetH net key <> ")"
+  where
+    tapTreeToTextNetH n tree = case tree of
+      TapLeaf d     -> descriptorToTextNetH n d
+      TapBranch l r -> "{" <> tapTreeToTextNetH n l <> "," <>
+                       tapTreeToTextNetH n r <> "}"
+
+keyExprToTextNetH :: Network -> KeyExpr -> Text
+keyExprToTextNetH net key = case key of
+  KeyLiteral pk -> hexEncode' (serializePubKeyCompressed pk)
+  KeyXPub xpub path range ->
+    encodeExtPubKey net xpub <> pathToTextH path <> rangeToTextH range
+  KeyXPriv xprv path range ->
+    encodeExtKey net xprv <> pathToTextH path <> rangeToTextH range
+  KeyWIF (SecKey sk) ->
+    let ver = if isMainnetVersion net then 0x80 else 0xef
+    in base58Check ver (BS.snoc sk 0x01)
+  KeyOrigin fp path inner ->
+    "[" <> hexEncode' fp <> pathToTextH path <> "]" <> keyExprToTextNetH net inner
+
+keyExprToXOnlyTextNetH :: Network -> KeyExpr -> Text
+keyExprToXOnlyTextNetH net key = case key of
+  KeyLiteral pk -> hexEncode' (BS.drop 1 (serializePubKeyCompressed pk))
+  KeyOrigin fp path inner ->
+    "[" <> hexEncode' fp <> pathToTextH path <> "]" <> keyExprToXOnlyTextNetH net inner
+  other -> keyExprToTextNetH net other
+
+pathToTextH :: [Word32] -> Text
+pathToTextH [] = ""
+pathToTextH path = "/" <> T.intercalate "/" (map idxToText path)
+  where
+    idxToText idx
+      | idx >= 0x80000000 = T.pack (show (idx .&. 0x7fffffff)) <> "h"
+      | otherwise         = T.pack (show idx)
+
+rangeToTextH :: DerivRange -> Text
+rangeToTextH (DerivIndex _)        = ""
+rangeToTextH DerivWildcard         = "/*"
+rangeToTextH DerivHardenedWildcard = "/*h"
+
+-- | Render a descriptor in public (neutered) form for @net@ with a valid
+-- BIP-380 checksum.  Used by @listdescriptors@ when @private=false@ so
+-- private keys (@xprv@/@tprv@/WIF) are never disclosed.
+descriptorToPublicTextNet :: Network -> Descriptor -> Text
+descriptorToPublicTextNet net desc =
+  let body = descriptorToTextNetH net (neuterDescriptor desc)
+  in fromMaybe body (addDescriptorChecksum body)
+
+-- | Synthesize the active external and internal HD descriptors for a wallet
+-- (BIP-44 pkh, BIP-49 sh(wpkh), BIP-84 wpkh, BIP-86 tr), matching the exact
+-- derivation paths used by 'getNewAddress' and 'getChangeAddressTyped'.
+-- Reference: bitcoin-core/src/wallet/walletutil.cpp GenerateWalletDescriptor
+-- and bitcoin-core/src/wallet/rpc/backup.cpp listdescriptors.
+walletHdDescriptors :: Wallet -> Word64 -> Bool -> IO [ImportedDescriptor]
+walletHdDescriptors wallet createdAt showPrivate = do
+  recvIdx <- readTVarIO (walletReceiveIndex wallet)
+  chgIdx  <- readTVarIO (walletChangeIndex wallet)
+  let net    = walletNetwork wallet
+      master = walletMasterKey wallet
+      gap    = fromIntegral (max 1 (walletGapLimit wallet)) :: Word32
+      schemes :: [(Word32, KeyExpr -> Descriptor)]
+      schemes =
+        [ (44, Pkh)
+        , (49, Sh . Wpkh)
+        , (84, Wpkh)
+        , (86, \k -> Tr k Nothing)
+        ]
+      mkEntry (purpose, mkDesc) (isInternal, chainIdx, nextIdx) =
+        let privPath = [ 0x80000000 .|. purpose
+                       , 0x80000000 .|. 0
+                       , 0x80000000 .|. 0
+                       , chainIdx
+                       ]
+            privDesc = mkDesc (KeyXPriv master privPath DerivWildcard)
+            descAst  = if showPrivate then privDesc else neuterDescriptor privDesc
+            body     = descriptorToTextNetH net descAst
+            descText = fromMaybe body (addDescriptorChecksum body)
+            rangeEnd = nextIdx + gap - 1
+        in ImportedDescriptor
+             { idDescriptor = descAst
+             , idDescText   = descText
+             , idActive     = True
+             , idInternal   = isInternal
+             , idTimestamp  = createdAt
+             , idNextIndex  = nextIdx
+             , idRangeStart = 0
+             , idRangeEnd   = rangeEnd
+             , idLabel      = Nothing
+             }
+  return [ mkEntry scheme branch
+         | scheme <- schemes
+         , branch <- [(False, 0 :: Word32, recvIdx), (True, 1 :: Word32, chgIdx)]
+         ]
+
 -- | Convert a key expression to text.
 keyExprToText :: KeyExpr -> Text
 keyExprToText key = case key of
@@ -6892,7 +7076,7 @@ createManagedWallet :: WalletManager
                     -> Bool           -- ^ disable_private_keys (watch-only)
                     -> Bool           -- ^ blank (no keys initially)
                     -> IO (Either Text WalletState)
-createManagedWallet wm name disablePrivateKeys _blank = do
+createManagedWallet wm name disablePrivateKeys blank = do
   -- Check if wallet already exists
   existingWallets <- readTVarIO (wmWallets wm)
   if Map.member name existingWallets
@@ -6934,6 +7118,8 @@ createManagedWallet wm name disablePrivateKeys _blank = do
           -- behaves watch-only.
           when disablePrivateKeys $
             atomically $ writeTVar (wsPrivateKeysEnabled walletState) False
+          when blank $
+            atomically $ writeTVar (wsBlank walletState) True
           atomically $ do
             modifyTVar' (wmWallets wm) (Map.insert name walletState)
             -- Set as default if first wallet
