@@ -392,8 +392,8 @@ spec = describe "listdescriptors: HD wallet descriptors and private-key guards" 
       (_, ePub2) <- call server "listdescriptors" []
       ePub2 `shouldBe` A.Null
 
-  it "listdescriptors_watchonly_and_blank_wallets: watch-only refuses private=true with -4; blank starts empty" $
-    withWalletServer $ \server _ _ -> do
+  it "listdescriptors_watchonly_and_blank_wallets: watch-only refuses private=true with -4; blank stays empty across reload and restore" $
+    withWalletServer $ \server _ dir -> do
       -- Watch-only wallet (disable_private_keys=true)
       (_, e1) <- call server "createwallet" [A.String "wo", A.Bool True]
       e1 `shouldBe` A.Null
@@ -421,6 +421,138 @@ spec = describe "listdescriptors: HD wallet descriptors and private-key guards" 
       eBlPriv `shouldBe` A.Null
       (_, blPrivDescs) <- either fail return (getDescriptors blPriv)
       blPrivDescs `shouldBe` []
+
+      -- Blank flag must survive backupwallet, unloadwallet + loadwallet, and restorewallet.
+      let blBackup = dir </> "bl.dat"
+      (_, eBlBk) <- call server "backupwallet" [A.String (T.pack blBackup)]
+      eBlBk `shouldBe` A.Null
+      (_, eBlUn) <- call server "unloadwallet" [A.String "bl"]
+      eBlUn `shouldBe` A.Null
+      (_, eBlLd) <- call server "loadwallet" [A.String "bl"]
+      eBlLd `shouldBe` A.Null
+
+      (blPubL, eBlPubL) <- call server "listdescriptors" [A.Bool False]
+      eBlPubL `shouldBe` A.Null
+      (_, blDescsL) <- either fail return (getDescriptors blPubL)
+      blDescsL `shouldBe` []
+      (blPrivL, eBlPrivL) <- call server "listdescriptors" [A.Bool True]
+      eBlPrivL `shouldBe` A.Null
+      (_, blPrivDescsL) <- either fail return (getDescriptors blPrivL)
+      blPrivDescsL `shouldBe` []
+
+      (_, eBlUn2) <- call server "unloadwallet" [A.String "bl"]
+      eBlUn2 `shouldBe` A.Null
+      (_, eBlRest) <- call server "restorewallet" [A.String "bl-restored", A.String (T.pack blBackup)]
+      eBlRest `shouldBe` A.Null
+
+      (blPubR, eBlPubR) <- call server "listdescriptors" [A.Bool False]
+      eBlPubR `shouldBe` A.Null
+      (_, blDescsR) <- either fail return (getDescriptors blPubR)
+      blDescsR `shouldBe` []
+      (blPrivR, eBlPrivR) <- call server "listdescriptors" [A.Bool True]
+      eBlPrivR `shouldBe` A.Null
+      (_, blPrivDescsR) <- either fail return (getDescriptors blPrivR)
+      blPrivDescsR `shouldBe` []
+
+      -- Encrypted blank wallet also preserves both encryption and blank=true on reload.
+      (_, eBlEnc) <- call server "encryptwallet" [A.String "blank pass"]
+      eBlEnc `shouldBe` A.Null
+      (_, eBlUn3) <- call server "unloadwallet" [A.String "bl-restored"]
+      eBlUn3 `shouldBe` A.Null
+      (_, eBlLd3) <- call server "loadwallet" [A.String "bl-restored"]
+      eBlLd3 `shouldBe` A.Null
+      (blPubEnc, eBlPubEnc) <- call server "listdescriptors" [A.Bool False]
+      eBlPubEnc `shouldBe` A.Null
+      (_, blDescsEnc) <- either fail return (getDescriptors blPubEnc)
+      blDescsEnc `shouldBe` []
+      (_, eBlLocked) <- call server "listdescriptors" [A.Bool True]
+      errCode eBlLocked `shouldBe` Just (-13)
+      (_, eBlUnlock) <- call server "walletpassphrase" [A.String "blank pass", A.Number 600]
+      eBlUnlock `shouldBe` A.Null
+      (blPrivEnc, eBlPrivEnc) <- call server "listdescriptors" [A.Bool True]
+      eBlPrivEnc `shouldBe` A.Null
+      (_, blPrivDescsEnc) <- either fail return (getDescriptors blPrivEnc)
+      blPrivDescsEnc `shouldBe` []
+
+  it "listdescriptors_watchonly_survives_loadwallet_and_restorewallet: watch-only wallet keeps empty HD set and -4 private=true guard across loadwallet and restorewallet" $
+    withWalletServer $ \server _ dir -> do
+      -- Grab a valid public wpkh() descriptor from a throwaway HD wallet for watch-only import check.
+      (_, eSrc) <- call server "createwallet" [A.String "src"]
+      eSrc `shouldBe` A.Null
+      (srcRes, eSrcLd) <- call server "listdescriptors" [A.Bool False]
+      eSrcLd `shouldBe` A.Null
+      (_, srcDescs) <- either fail return (getDescriptors srcRes)
+      srcWpkh <- maybe (fail "missing external wpkh()") return
+                   (findActiveDesc "wpkh(" False srcDescs)
+      pubWpkhDesc <- maybe (fail "missing desc") return (fieldText "desc" srcWpkh)
+      (_, eSrcUn) <- call server "unloadwallet" [A.String "src"]
+      eSrcUn `shouldBe` A.Null
+
+      -- Create watch-only wallet (disable_private_keys=true).
+      (_, e1) <- call server "createwallet" [A.String "wo-persist", A.Bool True]
+      e1 `shouldBe` A.Null
+      let checkPrivateKeysDisabled = do
+            (wi, eWi) <- call server "getwalletinfo" []
+            eWi `shouldBe` A.Null
+            case wi of
+              A.Object o -> KM.lookup "private_keys_enabled" o `shouldBe` Just (A.Bool False)
+              other      -> fail ("unexpected getwalletinfo: " ++ show other)
+          checkWatchOnlyGuards = do
+            (privR, ePriv) <- call server "listdescriptors" [A.Bool True]
+            privR `shouldBe` A.Null
+            errCode ePriv `shouldBe` Just (-4)
+            errMsg ePriv `shouldBe`
+              Just "Can't get private descriptor string for watch-only wallets"
+            (pubR, ePub) <- call server "listdescriptors" [A.Bool False]
+            ePub `shouldBe` A.Null
+            (_, pubDs) <- either fail return (getDescriptors pubR)
+            pubDs `shouldBe` []
+            checkPrivateKeysDisabled
+
+      checkWatchOnlyGuards
+
+      let woBackup = dir </> "wo.dat"
+      (_, eBk) <- call server "backupwallet" [A.String (T.pack woBackup)]
+      eBk `shouldBe` A.Null
+      (_, eUn1) <- call server "unloadwallet" [A.String "wo-persist"]
+      eUn1 `shouldBe` A.Null
+
+      -- loadwallet must preserve disable_private_keys (empty HD set + -4 on private=true).
+      (_, eLd) <- call server "loadwallet" [A.String "wo-persist"]
+      eLd `shouldBe` A.Null
+      checkWatchOnlyGuards
+
+      -- restorewallet must also preserve disable_private_keys.
+      (_, eUn2) <- call server "unloadwallet" [A.String "wo-persist"]
+      eUn2 `shouldBe` A.Null
+      (_, eRest) <- call server "restorewallet" [A.String "wo-restored", A.String (T.pack woBackup)]
+      eRest `shouldBe` A.Null
+      checkWatchOnlyGuards
+
+      -- Watch-only public descriptor import still works on the restored wallet,
+      -- and private=true still refuses with -4 instead of leaking tprv keys.
+      let impObj = A.object
+            [ "desc"      A..= pubWpkhDesc
+            , "timestamp" A..= A.String "now"
+            , "range"     A..= ([0, 5] :: [Int])
+            , "active"    A..= True
+            , "internal"  A..= False
+            ]
+      (impRes, eImp) <- call server "importdescriptors" [A.Array (V.singleton impObj)]
+      eImp `shouldBe` A.Null
+      case impRes of
+        A.Array v | V.length v == 1 ->
+          case v V.! 0 of
+            A.Object o -> KM.lookup "success" o `shouldBe` Just (A.Bool True)
+            other      -> fail ("unexpected import element: " ++ show other)
+        other -> fail ("unexpected importdescriptors result: " ++ show other)
+      (pubAfter, ePubAfter) <- call server "listdescriptors" [A.Bool False]
+      ePubAfter `shouldBe` A.Null
+      (_, pubAfterDescs) <- either fail return (getDescriptors pubAfter)
+      [ t | m <- pubAfterDescs, Just t <- [fieldText "desc" m] ] `shouldBe` [pubWpkhDesc]
+      (privAfter, ePrivAfter) <- call server "listdescriptors" [A.Bool True]
+      privAfter `shouldBe` A.Null
+      errCode ePrivAfter `shouldBe` Just (-4)
 
   it "listdescriptors_survives_loadwallet_and_restorewallet: descriptors match before and after reload/restore" $
     withWalletServer $ \server _ dir -> do
