@@ -84,6 +84,7 @@ import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
 import qualified Data.Map.Strict as Map
 import Data.Map.Strict (Map)
+import Data.Maybe (isJust)
 import qualified Data.Serialize
 import Data.Serialize (Get, Put, Serialize (..), getBytes,
                        getWord32le, getWord8, putByteString,
@@ -125,14 +126,23 @@ walletSnapshotMagic = "HSKWLT01"
 -- | On-disk format version. Bump on any layout change; 'decodeWalletSnapshot'
 -- refuses unknown versions (fault-tolerant load treats that as corrupt).
 --
--- Version 2 = version 1 + a trailing passphrase-encryption record
--- ('SnapEncryption'). Only an ENCRYPTED wallet is written as version 2;
--- an unencrypted wallet is still written byte-for-byte as version 1, so a
--- binary that predates version 2 still reads it.
+--   * Version 1 ('walletSnapshotVersionPlain'): unencrypted wallet with
+--     default flags (@private_keys_enabled = True@, @blank = False@).
+--   * Version 2 ('walletSnapshotVersionEncrypted'): version 1 + a trailing
+--     passphrase-encryption record ('SnapEncryption'), with default flags.
+--   * Version 3 ('walletSnapshotVersion'): version 1 + optional encryption
+--     record + wallet flags (@wsnPrivateKeysEnabled@, @wsnBlank@). Only
+--     written when a flag differs from the default (@disable_private_keys@
+--     or @blank@), so default unencrypted and encrypted wallets remain
+--     byte-for-byte version 1 / version 2.
 walletSnapshotVersion :: Word32
-walletSnapshotVersion = 2
+walletSnapshotVersion = 3
 
--- | Layout without the encryption record (every unencrypted wallet).
+-- | Layout with passphrase encryption and default wallet flags.
+walletSnapshotVersionEncrypted :: Word32
+walletSnapshotVersionEncrypted = 2
+
+-- | Layout without the encryption record and with default wallet flags.
 walletSnapshotVersionPlain :: Word32
 walletSnapshotVersionPlain = 1
 
@@ -177,10 +187,16 @@ data WalletSnapshot = WalletSnapshot
   , wsnUtxos          :: ![SnapUtxo]
   , wsnAddrLabels     :: !(Map Address Text)
   , wsnTxLabels       :: !(Map TxId Text)
-  , wsnLastSynced     :: !Word32               -- ^ chain height the UTXO ledger is reconciled to (rescan anchor)
-  , wsnEncryption     :: !(Maybe SnapEncryption)
+  , wsnLastSynced         :: !Word32               -- ^ chain height the UTXO ledger is reconciled to (rescan anchor)
+  , wsnEncryption         :: !(Maybe SnapEncryption)
       -- ^ 'Just' once the wallet is passphrase-encrypted (encryptwallet);
-      --   a reload restores it LOCKED.  Format version 2 only.
+      --   a reload restores it LOCKED.  Format version >= 2.
+  , wsnPrivateKeysEnabled :: !Bool
+      -- ^ False when created with @createwallet ... disable_private_keys=true@
+      --   (Core's WALLET_FLAG_DISABLE_PRIVATE_KEYS).  Defaults to True on v1/v2.
+  , wsnBlank              :: !Bool
+      -- ^ True when created with @createwallet ... blank=true@
+      --   (Core's WALLET_FLAG_BLANK_WALLET).  Defaults to False on v1/v2.
   } deriving (Show, Eq)
 
 --------------------------------------------------------------------------------
@@ -193,9 +209,13 @@ data WalletSnapshot = WalletSnapshot
 -- does the AES sealing.
 encodeWalletSnapshot :: WalletSnapshot -> ByteString
 encodeWalletSnapshot WalletSnapshot{..} = runPut $ do
+  let nonDefaultFlags = not wsnPrivateKeysEnabled || wsnBlank
+      ver
+        | nonDefaultFlags      = walletSnapshotVersion
+        | isJust wsnEncryption = walletSnapshotVersionEncrypted
+        | otherwise            = walletSnapshotVersionPlain
   putByteString walletSnapshotMagic
-  putWord32le (maybe walletSnapshotVersionPlain (const walletSnapshotVersion)
-                     wsnEncryption)
+  putWord32le ver
   putVarBytes' wsnMasterSecKey
   putVarBytes' wsnMasterChain
   putText wsnNetworkName
@@ -207,7 +227,15 @@ encodeWalletSnapshot WalletSnapshot{..} = runPut $ do
   putAddrTextMap wsnAddrLabels
   putTxIdTextMap wsnTxLabels
   putWord32le wsnLastSynced
-  mapM_ putSnapEncryption wsnEncryption
+  case ver of
+    1 -> pure ()
+    2 -> mapM_ putSnapEncryption wsnEncryption
+    _ -> do
+      case wsnEncryption of
+        Nothing  -> putBoolByte False
+        Just enc -> putBoolByte True >> putSnapEncryption enc
+      putBoolByte wsnPrivateKeysEnabled
+      putBoolByte wsnBlank
 
 -- | Parse a snapshot blob. 'Left' on magic / version / structural
 -- mismatch; the IO loader turns that into the move-aside recovery path.
@@ -217,7 +245,9 @@ decodeWalletSnapshot = runGet $ do
   when (magic /= walletSnapshotMagic) $
     fail "wallet snapshot: bad magic"
   ver <- getWord32le
-  when (ver /= walletSnapshotVersionPlain && ver /= walletSnapshotVersion) $
+  when (ver /= walletSnapshotVersionPlain
+        && ver /= walletSnapshotVersionEncrypted
+        && ver /= walletSnapshotVersion) $
     fail ("wallet snapshot: unsupported version " ++ show ver)
   sk      <- getVarBytes'
   cc      <- getVarBytes'
@@ -230,27 +260,46 @@ decodeWalletSnapshot = runGet $ do
   aLabels <- getAddrTextMap
   tLabels <- getTxIdTextMap
   synced  <- getWord32le
-  enc     <- if ver == walletSnapshotVersion
-               then Just <$> getSnapEncryption
-               else pure Nothing
+  (enc, pkEnabled, isBlank) <- case ver of
+    1 -> pure (Nothing, True, False)
+    2 -> do
+      e <- getSnapEncryption
+      pure (Just e, True, False)
+    _ -> do
+      hasEnc <- getBoolByte "encryption tag"
+      e <- if hasEnc then Just <$> getSnapEncryption else pure Nothing
+      pk <- getBoolByte "private_keys_enabled"
+      bl <- getBoolByte "blank"
+      pure (e, pk, bl)
   pure WalletSnapshot
-    { wsnMasterSecKey = sk
-    , wsnMasterChain  = cc
-    , wsnNetworkName  = net
-    , wsnGapLimit     = gap
-    , wsnReceiveIndex = recvIx
-    , wsnChangeIndex  = chgIx
-    , wsnAddresses    = addrs
-    , wsnUtxos        = utxos
-    , wsnAddrLabels   = aLabels
-    , wsnTxLabels     = tLabels
-    , wsnLastSynced   = synced
-    , wsnEncryption   = enc
+    { wsnMasterSecKey       = sk
+    , wsnMasterChain        = cc
+    , wsnNetworkName        = net
+    , wsnGapLimit           = gap
+    , wsnReceiveIndex       = recvIx
+    , wsnChangeIndex        = chgIx
+    , wsnAddresses          = addrs
+    , wsnUtxos              = utxos
+    , wsnAddrLabels         = aLabels
+    , wsnTxLabels           = tLabels
+    , wsnLastSynced         = synced
+    , wsnEncryption         = enc
+    , wsnPrivateKeysEnabled = pkEnabled
+    , wsnBlank              = isBlank
     }
 
 --------------------------------------------------------------------------------
 -- Codec helpers
 --------------------------------------------------------------------------------
+
+putBoolByte :: Bool -> Put
+putBoolByte b = putWord8 (if b then 1 else 0)
+
+getBoolByte :: String -> Get Bool
+getBoolByte label = getWord8 >>= \case
+  0 -> pure False
+  1 -> pure True
+  b -> fail ("wallet snapshot: invalid " ++ label ++ " byte " ++ show b)
 
 putVarBytes' :: ByteString -> Put
 putVarBytes' bs = putWord32le (fromIntegral (BS.length bs)) >> putByteString bs

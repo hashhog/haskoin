@@ -65,18 +65,20 @@ mkOutPoint n =
 -- | A minimal unencrypted snapshot for the codec tests.
 plainSnap :: WalletSnapshot
 plainSnap = WalletSnapshot
-  { wsnMasterSecKey = BS.replicate 32 0x11
-  , wsnMasterChain  = BS.replicate 32 0x22
-  , wsnNetworkName  = "regtest"
-  , wsnGapLimit     = 20
-  , wsnReceiveIndex = 0
-  , wsnChangeIndex  = 0
-  , wsnAddresses    = Map.empty
-  , wsnUtxos        = []
-  , wsnAddrLabels   = Map.empty
-  , wsnTxLabels     = Map.empty
-  , wsnLastSynced   = 0
-  , wsnEncryption   = Nothing
+  { wsnMasterSecKey       = BS.replicate 32 0x11
+  , wsnMasterChain        = BS.replicate 32 0x22
+  , wsnNetworkName        = "regtest"
+  , wsnGapLimit           = 20
+  , wsnReceiveIndex       = 0
+  , wsnChangeIndex        = 0
+  , wsnAddresses          = Map.empty
+  , wsnUtxos              = []
+  , wsnAddrLabels         = Map.empty
+  , wsnTxLabels           = Map.empty
+  , wsnLastSynced         = 0
+  , wsnEncryption         = Nothing
+  , wsnPrivateKeysEnabled = True
+  , wsnBlank              = False
   }
 
 -- P2WPKH-shaped 22-byte script (OP_0 PUSH20 <hash>) — content irrelevant
@@ -121,19 +123,21 @@ spec = describe "W166 durable wallet persistence (sweep wa0fq5wtk)" $ do
 
     it "G1.2: pure codec is a faithful round-trip" $ do
       let snap = WalletSnapshot
-            { wsnMasterSecKey = BS.replicate 32 0x11
-            , wsnMasterChain  = BS.replicate 32 0x22
-            , wsnNetworkName  = "main"
-            , wsnGapLimit     = 20
-            , wsnReceiveIndex = 7
-            , wsnChangeIndex  = 3
-            , wsnAddresses    = Map.empty
-            , wsnUtxos        = [ SnapUtxo (mkOutPoint 9)
-                                    (TxOut 12_345 sampleScript) 200 True ]
-            , wsnAddrLabels   = Map.empty
-            , wsnTxLabels     = Map.empty
-            , wsnLastSynced   = 944183
-            , wsnEncryption   = Nothing
+            { wsnMasterSecKey       = BS.replicate 32 0x11
+            , wsnMasterChain        = BS.replicate 32 0x22
+            , wsnNetworkName        = "main"
+            , wsnGapLimit           = 20
+            , wsnReceiveIndex       = 7
+            , wsnChangeIndex        = 3
+            , wsnAddresses          = Map.empty
+            , wsnUtxos              = [ SnapUtxo (mkOutPoint 9)
+                                          (TxOut 12_345 sampleScript) 200 True ]
+            , wsnAddrLabels         = Map.empty
+            , wsnTxLabels           = Map.empty
+            , wsnLastSynced         = 944183
+            , wsnEncryption         = Nothing
+            , wsnPrivateKeysEnabled = True
+            , wsnBlank              = False
             }
       decodeWalletSnapshot (encodeWalletSnapshot snap) `shouldBe` Right snap
 
@@ -159,6 +163,24 @@ spec = describe "W166 durable wallet persistence (sweep wa0fq5wtk)" $ do
       -- A record with a malformed IV is refused too.
       decodeWalletSnapshot
         (encodeWalletSnapshot plainSnap { wsnEncryption = Just enc { seIV = BS.replicate 3 0 } })
+        `shouldSatisfy` either (const True) (const False)
+
+    it "G1.5: version-3 snapshots round-trip watch-only and blank flags and reject bad flag bytes" $ do
+      let enc = SnapEncryption
+            { seSalt = BS.replicate 8 0x33, seIterations = 25000
+            , seIV = BS.replicate 16 0x44, seCiphertext = BS.replicate 48 0x55 }
+          woSnap    = plainSnap { wsnPrivateKeysEnabled = False }
+          blankSnap = plainSnap { wsnBlank = True }
+          encBlank  = plainSnap { wsnEncryption = Just enc, wsnBlank = True }
+          woBlob    = encodeWalletSnapshot woSnap
+      BS.take 4 (BS.drop 8 woBlob) `shouldBe` BS.pack [3, 0, 0, 0]
+      decodeWalletSnapshot woBlob `shouldBe` Right woSnap
+      decodeWalletSnapshot (encodeWalletSnapshot blankSnap) `shouldBe` Right blankSnap
+      decodeWalletSnapshot (encodeWalletSnapshot encBlank) `shouldBe` Right encBlank
+      -- Truncated or out-of-range flag byte fails decode instead of resetting flags.
+      decodeWalletSnapshot (BS.take (BS.length woBlob - 1) woBlob)
+        `shouldSatisfy` either (const True) (const False)
+      decodeWalletSnapshot (BS.take (BS.length woBlob - 1) woBlob <> BS.singleton 2)
         `shouldSatisfy` either (const True) (const False)
 
   ------------------------------------------------------------------------

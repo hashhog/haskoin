@@ -1303,6 +1303,16 @@ data Wallet = Wallet
       --   'snapshotWallet' persists it and a reload restores the wallet
       --   encrypted and locked.  Reference: wallet/wallet.cpp
       --   CWallet::EncryptWallet writes the CMasterKey record to the DB.
+  , walletPrivateKeysEnabled :: !(TVar Bool)
+      -- ^ False when created with @createwallet ... disable_private_keys=true@
+      --   (Core's WALLET_FLAG_DISABLE_PRIVATE_KEYS).  Shared with
+      --   'WalletState' as 'wsPrivateKeysEnabled' and persisted in
+      --   'WalletSnapshot' so reloads and restores stay watch-only.
+  , walletBlank        :: !(TVar Bool)
+      -- ^ True when created with @createwallet ... blank=true@
+      --   (Core's WALLET_FLAG_BLANK_WALLET).  Shared with 'WalletState' as
+      --   'wsBlank' and persisted in 'WalletSnapshot' so reloads and restores
+      --   do not synthesize built-in HD descriptors.
   }
 
 -- | A record of an outgoing transaction the wallet has produced.
@@ -1441,9 +1451,11 @@ loadWallet WalletConfig{..} mnemonic = do
   dirty <- newTVarIO False
   lastSynced <- newTVarIO 0
   encryption <- newTVarIO Nothing
+  privKeysEnabled <- newTVarIO True
+  blankVar <- newTVarIO False
   return $ Wallet master account recvIdx changeIdx addrs utxos wcNetwork wcGapLimit
                   addrLabels txLabels sentTxs txHistory persistPath dirty lastSynced
-                  encryption
+                  encryption privKeysEnabled blankVar
 
 -- | Save wallet state to a file.  Atomic + durable (temp + fsync +
 -- rename) with the spendable key material AES-sealed at rest.  This is
@@ -1503,6 +1515,8 @@ snapshotWallet wallet = atomically $ do
   tLabels <- readTVar (walletTxLabels wallet)
   synced  <- readTVar (walletLastSynced wallet)
   enc     <- readTVar (walletEncryption wallet)
+  pkEnabled <- readTVar (walletPrivateKeysEnabled wallet)
+  isBlank   <- readTVar (walletBlank wallet)
   let mk = walletMasterKey wallet
       snapUtxos =
         [ SnapUtxo { suOutPoint    = op
@@ -1511,18 +1525,20 @@ snapshotWallet wallet = atomically $ do
                    , suIsCoinbase  = wueIsCoinbase e }
         | (op, e) <- Map.toList utxos ]
   pure WalletSnapshot
-    { wsnMasterSecKey = getSecKey (ekKey mk)
-    , wsnMasterChain  = ekChainCode mk
-    , wsnNetworkName  = T.pack (Haskoin.Consensus.netName (walletNetwork wallet))
-    , wsnGapLimit     = fromIntegral (walletGapLimit wallet)
-    , wsnReceiveIndex = recvIx
-    , wsnChangeIndex  = chgIx
-    , wsnAddresses    = addrs
-    , wsnUtxos        = snapUtxos
-    , wsnAddrLabels   = aLabels
-    , wsnTxLabels     = tLabels
-    , wsnLastSynced   = synced
-    , wsnEncryption   = encryptedToSnap <$> enc
+    { wsnMasterSecKey       = getSecKey (ekKey mk)
+    , wsnMasterChain        = ekChainCode mk
+    , wsnNetworkName        = T.pack (Haskoin.Consensus.netName (walletNetwork wallet))
+    , wsnGapLimit           = fromIntegral (walletGapLimit wallet)
+    , wsnReceiveIndex       = recvIx
+    , wsnChangeIndex        = chgIx
+    , wsnAddresses          = addrs
+    , wsnUtxos              = snapUtxos
+    , wsnAddrLabels         = aLabels
+    , wsnTxLabels           = tLabels
+    , wsnLastSynced         = synced
+    , wsnEncryption         = encryptedToSnap <$> enc
+    , wsnPrivateKeysEnabled = pkEnabled
+    , wsnBlank              = isBlank
     }
 
 -- | The on-disk form of the encryption record and back.
@@ -1592,11 +1608,13 @@ restoreWalletFromSnapshot net path atRestKey WalletSnapshot{..} = do
   lastSynced  <- newTVarIO wsnLastSynced
   -- An encrypted wallet comes back encrypted; 'createWalletState' starts it
   -- LOCKED (no decrypted key), as Core loads an encrypted wallet.
-  encryption  <- newTVarIO (snapToEncrypted <$> wsnEncryption)
+  encryption      <- newTVarIO (snapToEncrypted <$> wsnEncryption)
+  privKeysEnabled <- newTVarIO wsnPrivateKeysEnabled
+  blankVar        <- newTVarIO wsnBlank
   pure $ Wallet master account recvIdx changeIdx addrs utxos net
                 (fromIntegral wsnGapLimit)
                 addrLabels txLabels sentTxs txHistory persistPath dirty lastSynced
-                encryption
+                encryption privKeysEnabled blankVar
 
 -- | Flush all dirty wallets in a manager to disk.  Intended for the
 -- periodic flusher thread and clean-shutdown hook.  Best-effort: a
@@ -3348,15 +3366,16 @@ data WalletState = WalletState
       --   bitcoin-core/src/wallet/walletutil.h).  Gates importdescriptors
       --   (privkey descriptors are refused with -4 on a disabled wallet,
       --   watch-only descriptors are refused on an ENABLED wallet —
-      --   wallet/rpc/backup.cpp:224-226, 259-262) and spending
-      --   (sendtoaddress refuses with -4).  Reported by getwalletinfo as
-      --   @private_keys_enabled@.  Runtime-only (not yet persisted in the
-      --   wallet snapshot; a restart reverts to True — acceptable because
-      --   the watch-only address set itself persists via wsnAddresses).
+      --   wallet/rpc/backup.cpp:224-226, 259-262), listdescriptors
+      --   (private=true is refused with -4 and no HD descriptors are
+      --   synthesized), and spending (sendtoaddress refuses with -4).
+      --   Reported by getwalletinfo as @private_keys_enabled@.  Shared with
+      --   'walletPrivateKeysEnabled' and persisted in 'WalletSnapshot'.
   , wsBlank        :: !(TVar Bool)
       -- ^ True when the wallet was created with @createwallet ... blank=true@
       --   (Core's WALLET_FLAG_BLANK_WALLET).  A blank wallet has no active
-      --   built-in HD descriptors until descriptors are imported.
+      --   built-in HD descriptors until descriptors are imported.  Shared
+      --   with 'walletBlank' and persisted in 'WalletSnapshot'.
   , wsCreatedAt    :: !Word64
       -- ^ UNIX epoch timestamp (seconds) recorded when this WalletState was
       --   initialized; surfaced as @timestamp@ for built-in HD descriptors.
@@ -3562,13 +3581,13 @@ isWalletLocked ws = do
 -- | Create a new WalletState from a Wallet.
 createWalletState :: Wallet -> IO WalletState
 createWalletState w = do
-  -- Shared with the wallet so the encryption state is persisted with it.
-  let encrypted = walletEncryption w
+  -- Shared with the wallet so encryption and wallet flags persist with it.
+  let encrypted       = walletEncryption w
+      privKeysEnabled = walletPrivateKeysEnabled w
+      blankVar        = walletBlank w
   unlockExpiry <- newTVarIO Nothing
   decryptedKey <- newTVarIO Nothing
   descriptors <- newTVarIO []
-  privKeysEnabled <- newTVarIO True
-  blankVar <- newTVarIO False
   createdAt <- (round :: POSIXTime -> Word64) <$> getPOSIXTime
   return WalletState
     { wsWallet = w
@@ -7099,10 +7118,16 @@ createManagedWallet wm name disablePrivateKeys blank = do
           let config  = WalletConfig (wmNetwork wm) 20 ""
               datPath = walletPath </> "wallet.dat"
           atRestKey <- WP.loadOrCreateAtRestKey (wmWalletDir wm </> "wallet.key")
-          -- For blank wallet, create with a random mnemonic but don't
-          -- pre-generate addresses; otherwise normal creation.  Both paths
-          -- are now identical once persistence is attached.
+          -- Set wallet flags (Core's WALLET_FLAG_DISABLE_PRIVATE_KEYS and
+          -- WALLET_FLAG_BLANK_WALLET, wallet/rpc/wallet.cpp createwallet) on
+          -- the Wallet BEFORE the initial save so loadwallet/restorewallet
+          -- preserve them.  WalletState shares these TVars.
           (_mnemonic, wallet) <- createWallet config
+          atomically $ do
+            when disablePrivateKeys $
+              writeTVar (walletPrivateKeysEnabled wallet) False
+            when blank $
+              writeTVar (walletBlank wallet) True
           attachWalletPersistence wallet datPath atRestKey
           saveRes <- persistWallet wallet
           case saveRes of
@@ -7110,16 +7135,6 @@ createManagedWallet wm name disablePrivateKeys blank = do
                                   ++ T.unpack name ++ ": " ++ e
             Right _ -> pure ()
           walletState <- createWalletState wallet
-          -- Honor disable_private_keys (Core's WALLET_FLAG_DISABLE_PRIVATE_KEYS,
-          -- wallet/rpc/wallet.cpp createwallet): the flag gates privkey imports
-          -- and spending, and getwalletinfo reports it.  The underlying HD
-          -- keychain still exists (blank-wallet semantics beyond the flag are
-          -- out of scope), but every RPC consults this flag, so the wallet
-          -- behaves watch-only.
-          when disablePrivateKeys $
-            atomically $ writeTVar (wsPrivateKeysEnabled walletState) False
-          when blank $
-            atomically $ writeTVar (wsBlank walletState) True
           atomically $ do
             modifyTVar' (wmWallets wm) (Map.insert name walletState)
             -- Set as default if first wallet
