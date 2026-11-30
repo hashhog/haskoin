@@ -553,6 +553,7 @@ import Haskoin.BlockTemplate (BlockTemplate(..), TemplateTransaction(..),
                                createBlockTemplate, submitBlock)
 import Haskoin.Wallet (Descriptor(..), KeyExpr(..), TapTree(..), ParseError(..),
                         parseDescriptor, descriptorToText, descriptorToTextNet,
+                        descriptorToPublicTextNet, walletHdDescriptors,
                         deriveAddresses, addressToTextW,
                         deriveScripts, descriptorChecksum, addDescriptorChecksum,
                         validateDescriptorChecksum, isRangeDescriptor,
@@ -7615,37 +7616,72 @@ importElemErr code msg = object
   , "error"   .= RpcError code msg
   ]
 
--- | List imported descriptors.
+-- | List all descriptors present in a wallet (the wallet's active HD
+-- descriptors plus any descriptors imported via @importdescriptors@).
 -- Reference: bitcoin-core/src/wallet/rpc/backup.cpp listdescriptors.
 -- Parameters:
---   private (boolean, optional): Whether to show private keys (default: false)
+--   private (boolean, optional): Whether to show private descriptors (default: false)
 -- Returns:
---   Object with wallet_name and array of descriptor objects, sourced from
---   the wallet's 'wsDescriptors' (populated by importdescriptors).
+--   Object with wallet_name and array of descriptor objects sorted by @desc@.
 handleListDescriptors :: RpcServer -> Value -> IO RpcResponse
-handleListDescriptors server params = withWalletMgr server $ \wm -> do
-  let _showPrivate = fromMaybe False (extractParam params 0 :: Maybe Bool)
-  eWallet <- getNamedWalletForRequest wm
-  case eWallet of
-    Left walletErr -> return walletErr
-    Right (walletName, ws) -> do
-      descs <- readTVarIO (wsDescriptors ws)
-      let descToJson d = object $
-            [ "desc"      .= idDescText d
-            , "timestamp" .= idTimestamp d
-            , "active"    .= idActive d
-            , "internal"  .= idInternal d
-            ] ++
-            (if isRangeDescriptor (idDescriptor d)
-               then [ "range" .= [idRangeStart d, idRangeEnd d]
-                    , "next"  .= idNextIndex d
-                    ]
-               else [])
-      let result = object
-            [ "wallet_name" .= walletName
-            , "descriptors" .= map descToJson descs
-            ]
-      return $ RpcResponse result Null Null
+handleListDescriptors server params =
+  case parsePrivateParam params of
+    Left errResp      -> return errResp
+    Right showPrivate -> withWalletMgr server $ \wm -> do
+      eWallet <- getNamedWalletForRequest wm
+      case eWallet of
+        Left walletErr -> return walletErr
+        Right (walletName, ws) -> do
+          pkEnabled <- readTVarIO (wsPrivateKeysEnabled ws)
+          if showPrivate && not pkEnabled
+            then return $ rpcFail rpcWalletError
+              "Can't get private descriptor string for watch-only wallets"
+            else
+              let unlockGate = if showPrivate then ensureWalletIsUnlocked ws else id
+              in unlockGate $ do
+                isBlank  <- readTVarIO (wsBlank ws)
+                hdDescs  <- if pkEnabled && not isBlank
+                              then walletHdDescriptors (wsWallet ws) (wsCreatedAt ws) showPrivate
+                              else return []
+                impDescs <- readTVarIO (wsDescriptors ws)
+                let net = walletNetwork (wsWallet ws)
+                    renderImported d
+                      | showPrivate = d
+                      | descriptorHasPrivateKeys (idDescriptor d) =
+                          d { idDescText = descriptorToPublicTextNet net (idDescriptor d) }
+                      | otherwise = d
+                    allDescs = sortOn idDescText (hdDescs ++ map renderImported impDescs)
+                    descToJson d = object $
+                      [ "desc"      .= idDescText d
+                      , "timestamp" .= idTimestamp d
+                      , "active"    .= idActive d
+                      ] ++
+                      (if idActive d
+                         then ["internal" .= idInternal d]
+                         else []) ++
+                      (if isRangeDescriptor (idDescriptor d)
+                         then [ "range"      .= [idRangeStart d, idRangeEnd d]
+                              , "next"       .= idNextIndex d
+                              , "next_index" .= idNextIndex d
+                              ]
+                         else [])
+                    result = object
+                      [ "wallet_name" .= walletName
+                      , "descriptors" .= map descToJson allDescs
+                      ]
+                return $ RpcResponse result Null Null
+  where
+    parsePrivateParam :: Value -> Either RpcResponse Bool
+    parsePrivateParam (Object km) = case KM.lookup "private" km of
+      Nothing       -> Right False
+      Just Null     -> Right False
+      Just (Bool b) -> Right b
+      Just _        -> Left $ rpcFail rpcTypeError "JSON value is not of expected type bool"
+    parsePrivateParam Null = Right False
+    parsePrivateParam v = case rawParamAt v 0 of
+      Nothing       -> Right False
+      Just (Bool b) -> Right b
+      Just _        -> Left $ rpcFail rpcTypeError "JSON value is not of expected type bool"
 
 --------------------------------------------------------------------------------
 -- PSBT RPC Handlers
