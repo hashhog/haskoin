@@ -10,7 +10,7 @@ regtest examples below were run with Bitcoin Core v31.1; put its `bitcoind` and
 cabal test --test-show-details=direct
 ```
 
-builds and runs the eight test suites in `haskoin.cabal`:
+builds and runs the 76 test suites in `haskoin.cabal`:
 
 | Suite | What it covers |
 |---|---|
@@ -21,20 +21,22 @@ builds and runs the eight test suites in `haskoin.cabal`:
 | `parallel-script` | Parallel script checking agrees with serial checking |
 | `gate6` | Disk and database errors are not recorded as invalid blocks |
 | `reload-rewind-test`, `reconcile-forward-test` | Restart paths: the stored tip and the applied UTXO set stay consistent |
+| 68 targeted regression suites | Isolated hspec suites for consensus, script flags, P2P anti-DoS/compact blocks/addrman, mempool/RBF/packages, pruning, RPC, and wallet behavior |
 
-On 2026-10-17 seven suites passed. `script-vectors` ran 1,109 legacy and 65 witness
-vectors with no failures, and `sighash-vectors` 500 of 500. `haskoin-test` ran 5,507
-examples with 462 pending and 2 failures, both checks that read the source text rather than
-run code:
+On 2026-12-14 all 75 standalone suites passed (`script-vectors` ran 1,109 legacy and 65 witness
+vectors with 0 failures; `sighash-vectors` ran 500 of 500 with 0 failures; `parallel-script`
+passed 15 of 15 standalone, though its wall-clock scaling check can fail under heavy CPU
+contention when all 76 suites run concurrently). `haskoin-test` ran 5,569 examples with 460
+pending and 2 persistent failures, both checks that read the source text rather than run code:
 
 - `W99 ProcessMessage dispatch gates ... G27 BUG: getdata pruning (HAVE_DATA check) absent`
 - `W124 — Operator experience ... G22 (PARTIAL): acceptLoop in Network.hs:3749 has NO catch around forever`
 
 Most pending examples name a known gap against Core (for example `CoinGrinder absent`); a
-few skip an integration leg whose tool is missing. One, `PUB->SUB round-trip via libzmq
-inproc handshake`, marks itself pending when it loses a timing race, so the pending count
-can be 462 or 463 (both seen on 2026-10-18). Run one part of the suite with `--match`, as
-in [CONTRIBUTING.md](../CONTRIBUTING.md).
+few skip an integration leg whose tool is missing. Timing-sensitive examples (such as
+`PUB->SUB round-trip via libzmq inproc handshake` or `W168 getblockfrompeer` under heavy
+concurrent load) can occasionally flake and pass on a standalone rerun. Run one suite or
+subset with `--match`, as in [CONTRIBUTING.md](../CONTRIBUTING.md).
 
 Keep `TMPDIR` short when running the suite. The two `sd_notify` examples create a Unix
 socket under it, and they fail with `pokeSockAddr: path is too long` if the socket path is
@@ -147,17 +149,16 @@ python3 test/p2a_followups_core_parity.py --bitcoind "$(command -v bitcoind)" --
 ```
 
 The first covers `invalidateblock`/`reconsiderblock`, `submitblock` result strings, and
-mempool and `getblocktemplate` ordering for a parent and child. It matches on every chain
-check. It reports 6 mismatches, all in `getblocktemplate` (see below), and in some runs a
-seventh, `getrawmempool order`: haskoin does not list the parent and child in a fixed
-order. On 2026-10-18 that seventh mismatch appeared in 2 of 4 runs. The second covers `decodescript`, descriptors, `decoderawtransaction` and
-pay-to-anchor outputs: 133 matched, 11 mismatched, 1 justified (the two chains differ). The
-mismatches are listed in [rpc.md](rpc.md).
+mempool and `getblocktemplate` ordering, `depends`, `fee`, `weight` and `sigops` for a
+parent and child. On 2026-12-14 it matched on every chain check and every `getblocktemplate`
+check, leaving only `getrawmempool order`: haskoin does not list the parent and child in a
+fixed order. The second covers `decodescript`, descriptors, `decoderawtransaction` and
+pay-to-anchor outputs: on 2026-12-14 it reported 119 matched, 11 mismatched, 1 justified
+(the two chains differ) and 1 not run (`createwallet` returned HTTP 500 in the script's
+wallet leg). The RPC mismatches are listed in [rpc.md](rpc.md).
 
 ## Known limitations
 
-- `getblocktemplate` can list a child transaction before its in-mempool parent, and reports
-  `sigops` as 0. Do not mine with it.
 - `getrawmempool` lists transactions in an order that can change from run to run, so a
   parent can come after its child.
 - JSON-RPC responses always have `"id": null`.

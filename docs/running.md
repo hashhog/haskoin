@@ -67,6 +67,8 @@ Every option of `haskoin node`, from `parseNodeOptions` in `app/Main.hs`:
 | `--asmap FILE` | off | ASMap file for address bucketing (max 8 MiB). |
 | `--peerbloomfilters BOOL` | `False` | Advertise `NODE_BLOOM` and serve BIP-37 filters. |
 | `--dbcache MiB` | 450 | UTXO cache and RocksDB block cache size. |
+| `--fallbackfee AMT` | `0` | Wallet fee rate (BTC/kvB) used when fee estimation has insufficient data; `0` disables (matches Core). |
+| `--maxmempool N` | 300 | Keep the transaction memory pool below N megabytes (matches Core). |
 | `--par N` | 0 | Script-check threads: 0 = all cores, 1 = serial, N = N threads, negative = leave that many cores free. |
 | `--prune N` | 0 | 0 = keep all blocks, 1 = prune only via `pruneblockchain`, ≥ 550 = keep the stored block bodies and undo data under about N MiB. See [Pruning](#pruning). |
 | `--noassumevalid` | off | Verify every script, including those below the built-in assumevalid block (mainnet 938,343). |
@@ -77,7 +79,8 @@ Every option of `haskoin node`, from `parseNodeOptions` in `app/Main.hs`:
 | `--reindex-chainstate` | off | Drop the UTXO set and reconnect every stored block from height 1. |
 | `--reindex` | off | Currently the same as `--reindex-chainstate`. |
 | `--load-snapshot PATH` | none | Load a Core-format UTXO snapshot (`dumptxoutset` output) before networking starts. The base block must be one of the built-in assumeutxo heights. |
-| `--metricsport N` | 9332 | Prometheus metrics on `/metrics`. 0 disables it. |
+| `--metricsport N` | 9332 | Prometheus metrics on `/metrics` (binds `127.0.0.1` by default). 0 disables it. |
+| `--metricsbind ADDR` | `127.0.0.1` | Address the Prometheus metrics server binds (the endpoint is unauthenticated). |
 | `--healthport N` | 0 | A `/health` endpoint that answers `ok`. 0 disables it. |
 | `--daemon` | off | Detach into the background. |
 | `--pid PATH` | `<netdir>/haskoin.pid` | PID file. |
@@ -97,9 +100,9 @@ that network. Command-line options win over the file.
 
 Keys read from the file: `rpcport`, `rpcuser`, `rpcpassword`, `rpc-tls-cert`, `rpc-tls-key`,
 `rest`, `port`, `listen`, `bind`, `maxpeers`, `connect`, `dnsseed`, `externalip`, `discover`,
-`asmap`, `peerbloomfilters`, `dbcache`, `par`, `prune`, `assumevalid` (only `0` has an
+`asmap`, `peerbloomfilters`, `dbcache`, `fallbackfee`, `maxmempool`, `par`, `prune`, `assumevalid` (only `0` has an
 effect), `txospenderindex`, `txindex`, `blockfilterindex`, `coinstatsindex`, `reindex`,
-`reindex-chainstate`, `load-snapshot`, `metricsport`, `healthport`, `daemon`, `pid`,
+`reindex-chainstate`, `load-snapshot`, `metricsport`, `metricsbind`, `healthport`, `daemon`, `pid`,
 `logfile`, `printtoconsole`, `debug`. Booleans accept `1`/`0`, `true`/`false`, `yes`/`no`
 and `on`/`off`. `connect`, `bind`, `externalip` and `debug` take comma-separated lists.
 
@@ -165,9 +168,10 @@ output to `<netdir>/debug.log` (or `--logfile`), and prints where the log and PI
 SIGINT and SIGTERM shut the node down cleanly, as does the `stop` RPC.
 
 With `--metricsport` (on by default at 9332) Prometheus metrics are served at
-`http://<host>:<port>/metrics`. If the port is already in use, the node still logs
-`Prometheus metrics server listening on port N`, then
-`Network.Socket.bind: resource busy (Address already in use)`, and runs on without metrics.
+`http://127.0.0.1:<port>/metrics` (pass `--metricsbind ADDR` or set `metricsbind=` to
+bind another interface; the endpoint is unauthenticated). If the port is already in use,
+the node logs `Prometheus metrics server listening on 127.0.0.1:N` and
+`Prometheus metrics server on 127.0.0.1:N stopped: ...`, and runs on without metrics.
 When the node is started by systemd with `Type=notify` it reports readiness through
 `NOTIFY_SOCKET`.
 

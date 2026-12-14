@@ -82,7 +82,7 @@ field-by-field against Core.
 
 | Method | Difference from Core |
 |---|---|
-| `getblocktemplate` | Can order a child before its in-mempool parent, and reports `sigops` 0. See [status.md](status.md#known-limitations). |
+| `getblocktemplate` |  |
 | `getmininginfo` |  |
 | `getprioritisedtransactions` |  |
 | `prioritisetransaction` |  |
@@ -220,15 +220,15 @@ field-by-field against Core.
 
 ## Core methods haskoin does not implement
 
-Compared with the RPC tables in Bitcoin Core's source, these are missing and answer
-`-32601 Method not found`: `abandontransaction`, `abortrescan`, `createwalletdescriptor`,
-`enumeratesigners`, `getaddressesbylabel`, `getdescriptoractivity`, `gethdkeys`,
-`getmempoolcluster`, `getrawchangeaddress`, `getreceivedbyaddress`, `getreceivedbylabel`,
-`getzmqnotifications`, `importprunedfunds`, `keypoolrefill`, `listaddressgroupings`,
-`listlabels`, `listlockunspent`, `listreceivedbyaddress`, `listreceivedbylabel`,
-`listsinceblock`, `listwalletdir`, `lockunspent`, `migratewallet`, `removeprunedfunds`,
-`sendall`, `sendmany`, `setwalletflag`, `simulaterawtransaction`, `walletdisplayaddress`,
-`walletpassphrasechange`.
+Compared with the RPC tables in Bitcoin Core v31.1, these 32 methods are missing and answer
+`-32601 Method not found`: `abandontransaction`, `abortprivatebroadcast`, `abortrescan`,
+`createwalletdescriptor`, `enumeratesigners`, `getaddressesbylabel`, `getdescriptoractivity`,
+`gethdkeys`, `getmempoolcluster`, `getprivatebroadcastinfo`, `getrawchangeaddress`,
+`getreceivedbyaddress`, `getreceivedbylabel`, `getzmqnotifications`, `importprunedfunds`,
+`keypoolrefill`, `listaddressgroupings`, `listlabels`, `listlockunspent`,
+`listreceivedbyaddress`, `listreceivedbylabel`, `listsinceblock`, `listwalletdir`,
+`lockunspent`, `migratewallet`, `removeprunedfunds`, `sendall`, `sendmany`, `setwalletflag`,
+`simulaterawtransaction`, `walletdisplayaddress`, `walletpassphrasechange`.
 
 ## Other differences
 

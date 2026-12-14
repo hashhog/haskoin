@@ -2,30 +2,44 @@
 
 ## Unreleased
 
-- fix: store an out-of-order body without ConnectBlock against the current UTXO (Core AcceptBlock), and reassign next-needed after BLOCK_STALLING_TIMEOUT (2s) when the assigned peer sends later heights instead. Live 2026-09-24: ahead arrivals were reason=validation Missing UTXO; next-needed stayed already-inflight on one peer because first-byte mute never fired. Discriminator: stored=yes invalid=no (hcInvalidated is RPC-only).
-- feat: log the download-stall discriminator. Unconnected arrivals carry the underlying reject (`err=`), including blocks ahead of next-needed that were only tagged `reason=validation`. Each linear getdata window logs every peer's connected-at-send and send outcome, and the next-needed height logs which peer it was assigned to and whether that send left the process. `requestFromPeer` failures name the message type and the peer state. Instrumentation only — refill, inflight accounting, and peer selection are unchanged.
-- fix: R5 regtest wallet lane T3 2/16 → 16/16. Core error codes on createwallet/getnewaddress/listunspent/listtransactions/walletcreatefundedpsbt/sendtoaddress/stop; getwalletinfo txcount + blank/flags/lastprocessedblock; getaddressinfo and listunspent descriptor fields; new getbalances, send, walletprocesspsbt, and backupwallet; restorewallet loads a backup file (Core), not a mnemonic.
-- feat: name the branch on every linear-download getdata window (`branch=progress|stall|receipt`) and count MBlock bodies that arrive without connecting (`Block arrived unconnected`, with reason + running count). Instrumentation only — e8a03a9 refill/cap behaviour is unchanged. The kicker line keeps the `Block-gap kicker: pipelining` prefix and appends `branch=`; UpdateTip is untouched.
-- feat: single `--connect` peer defaults the per-peer in-flight cap to 128 (`HASHHOG_BLOCKS_IN_FLIGHT_PER_PEER` overrides); MBlock refills the pipeline on receipt so a local feeder does not wait for the 0.4s kicker poll
+### Consensus & script
+- Match Bitcoin Core's script interpreter on `OP_IF`/`OP_ELSE` condition stacks (O(1) tracking and failing unbalanced conditionals at script end), precomputed BIP-143/BIP-341 sighash digests, and five script verification flag checks.
+- Match Core's block and chain validation: BIP-30 zero-output transaction handling, BIP-68 relative locktime coin MTP resolution on P2P block paths, assume-valid time and ancestor checks (using a height index instead of a linear walk), header-version gating, testnet4 genesis and regtest parameters, and starting reorgs strictly from the connected tip.
+- Keep failed and side-branch blocks across restarts, recompute the best header on reload, reload headers above the connected tip as header-only unless their body is stored, and align `reconsiderblock` equal-work tie-breaking and `submitblock` validation order (`CheckBlock` PoW/merkle first, `duplicate`, `duplicate-invalid`, `bad-prevblk`, `prev-blk-not-found`) with Core.
 
-## v1.0.2 — 2026-09-11
+### Storage & pruning
+- Fix `--prune` so pruning deletes stored block bodies and undo records from RocksDB and compacts the database to reclaim disk space; drop `NODE_NETWORK` when running pruned or from a snapshot and report blocks below the prune floor as unavailable.
 
-- fix: fork-aware download serves historical getdata only to NODE_NETWORK peers and reorgs a downloaded heavier prefix (does not wait for the header tip)
-- feat: T2 R5 probe parity (error codes, createpsbt object outputs, WIF sign header, utxoupdatepsbt / descriptorprocesspsbt)
-- feat: script-verification counter; getchainstates validated is honest for --load-snapshot
-- 30cccf3 fix: dumpTxOutSetFromDB streams one txid group instead of the whole coin set
-- 5b59a06 fix: gettxoutsetinfo hashed the set from a materialised list of every coin
+### P2P & sync
+- Add Bitcoin Core's anti-DoS headers presync/redownload work gate before accepting low-work header chains.
+- Serve BIP-152 compact blocks (`cmpctblock` and `blocktxn`) to peers, gate `cmpctblock` headers before constructing partial blocks, match short IDs against cached mempool `wtxid`s, and reject `getblocktxn` index-gap overflows.
+- Harden P2P networking and sync: draw BIP-324 handshake keys and garbage from the CSPRNG, key bans and discouragement by IP with bounded maps, cap and prune address manager indexes and file gossip under the sending peer, feed inbound eviction real ping/block/tx times and keyed netgroups, release outbound netgroups on disconnect, serve `getdata` lazily without amplification, read socket frames linearly, record block `notfound` only for in-flight hashes, check block mutation before marking a block failed, and store out-of-order block bodies without stalling on a slow peer.
+- Answer per-block fork points from the best-header index instead of a linear walk, and default the per-peer in-flight block window to 128 for a single `--connect` peer.
 
+### Mempool & policy
+- Add `--maxmempool` (default 300 MB) sized by Core's `DynamicMemoryUsage`, and check mempool scripts with Core's `STANDARD_SCRIPT_VERIFY_FLAGS` (with the native Pay-to-Anchor exemption).
+- Serialize mempool admission and removal under the chain lock, bound cluster-limit searches, check in-pool conflicts for package RBF, evict RBF conflicts only after replacement checks pass, count conflicting clusters for RBF rule 5, and move/re-add mempool entries across `invalidateblock`, `reconsiderblock`, `preciousblock`, and reorgs (dropping non-final transactions and immature coinbase spends).
+
+### RPC, REST & metrics
+- Remove the built-in default RPC username/password; require `.cookie` authentication or explicit `--rpcuser` and `--rpcpassword`, and refuse non-loopback `Host` headers on loopback RPC.
+- Bind the Prometheus `/metrics` listener to `127.0.0.1` by default, add `--metricsbind` (and `metricsbind=` in `haskoin.conf`), and cap concurrent metrics connections.
+- Fix `getblocktemplate` to order parent transactions before children, emit 1-based `depends`, compute `default_witness_commitment`, and report full `sigops` cost.
+- Align RPC and REST behavior with Bitcoin Core v31.1 across `getrawmempool` (verbose chunk/depends/spentby fields), `getmempoolentry`, `getmempoolinfo` (`usage`), `testmempoolaccept` (packages and `reject-details`), `submitpackage`, `sendrawtransaction` (error order and unbroadcast tracking), `getblock` (boolean verbosity), `getblockheader`, `getrawtransaction`, `getblockchaininfo`, `getchaintips`, `getchaintxstats`, `getpeerinfo` (`addrbind`/`addrlocal`), `stop`, strict transaction hex decoding, and `/rest/mempool/info.json`.
+
+### Wallet
+- Add `--fallbackfee` (default `0`, disabled) and fail wallet sends when fee estimation has insufficient data and no fallback fee is configured.
+- Enforce `walletpassphrase` unlock checks on key-exporting and signing RPCs, persist encrypted master keys across reloads on `encryptwallet`, make wallet backups self-contained, and route every wallet RPC through `/wallet/<name>` URI selection.
+- Return active HD descriptors from `listdescriptors` (persisting `blank` and `disable_private_keys` flags), credit loaded wallets on `submitblock`, report immature coinbase maturity accurately in `listtransactions`, remove legacy balance fields from `getwalletinfo`, and add `getbalances`, `send`, `walletprocesspsbt`, `backupwallet`, and file-based `restorewallet`.
 
 ## v1.0.2 — 2026-09-11
 
 Changes since `v1.0.0`:
 
-- dumpTxOutSetFromDB streams one txid group at a time (no full coin set in RAM)
-- f72a884 docs: say the cited paths are private before the claims that rest on them
-- 84a1fd1 fix: stage snapshot coins and hash them before they can touch the live chainstate
-- fce0217 fix: UTXO-iterating RPCs must report the validated tip, not the best header
-- c2457e8 fix: submitblock must compare against the validated tip, not the best header
-- 4a9c082 fix: the snapshot hash gate was dead code
-- b10f58b feat: HASHHOG_UNSAFE_SNAPSHOT_HEIGHT — accept an un-anchored UTXO snapshot
-
+- fix: fork-aware download serves historical getdata only to NODE_NETWORK peers and reorgs a downloaded heavier prefix (does not wait for the header tip)
+- feat: RPC parity for error codes, `createpsbt` object outputs, WIF sign header, `utxoupdatepsbt`, and `descriptorprocesspsbt`
+- feat: script-verification counter; `getchainstates` `validated` is accurate for `--load-snapshot`
+- fix: `dumpTxOutSetFromDB` streams one txid group at a time instead of materialising the whole coin set in RAM
+- fix: `gettxoutsetinfo` streams coins instead of hashing from a materialised list of every coin
+- fix: stage snapshot coins and hash them before they can touch the live chainstate; fix dead snapshot hash gate
+- fix: UTXO-iterating RPCs and `submitblock` compare against the validated tip, not the best header
+- feat: `HASHHOG_UNSAFE_SNAPSHOT_HEIGHT` — accept an un-anchored UTXO snapshot for testing
