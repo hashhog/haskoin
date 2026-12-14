@@ -13,9 +13,10 @@ A Bitcoin full node written from scratch in Haskell. One of the ten [hashhog](ht
 | RPC | 135 JSON-RPC methods modelled on Core's, plus optional REST. Known differences in [docs/rpc.md](docs/rpc.md). |
 | P2P | Headers-first sync, inbound and outbound peers, BIP-324 v2 transport, addrv2, compact blocks, SOCKS5/Tor/I2P outbound. |
 | Wallet | Descriptor wallets, multi-wallet, PSBT, BIP-32/39 keys. No custody audit. |
-| Known limitations | `getblocktemplate` can order a child before its parent (do not mine with it). No signet. RPC responses carry `"id": null`. See [docs/status.md](docs/status.md#known-limitations). |
+| Tests | 76 Cabal test suites: 75 standalone suites pass (including Core's `script_tests.json` and `sighash.json` vectors); `haskoin-test` runs 5,569 examples (460 pending, 2 known source-text checks). See [docs/status.md](docs/status.md#test-suites). |
+| Known limitations | No signet. JSON-RPC responses carry `"id": null`. `getrawmempool` ordering is not fixed. Default RPC port is 8332 on every network. See [docs/status.md](docs/status.md#known-limitations). |
 
-Last updated: 2026-10-23.
+Last updated: 2026-12-14.
 
 ## Quick start
 
@@ -67,10 +68,10 @@ uses a subdirectory of it: `main`, `testnet3`, `testnet4` or `regtest`.
 | Regtest | 18444 | 8332 unless `--rpcport` |
 
 The RPC port does not follow the network: it is 8332 unless you pass `--rpcport`. RPC listens
-on `127.0.0.1` only. A Prometheus metrics endpoint listens on port 9332 unless you pass
-`--metricsport 0`. If something else already holds that port (another node, or a Bitcoin Core
-exporting metrics there), haskoin keeps running without metrics and logs
-`Network.Socket.bind: resource busy (Address already in use)`, so give each node its own
+on `127.0.0.1` only. An unauthenticated Prometheus metrics endpoint listens on `127.0.0.1:9332`
+unless you pass `--metricsbind` or `--metricsport 0`. If that port is already in use, haskoin
+keeps running without metrics and logs
+`Prometheus metrics server on 127.0.0.1:9332 stopped: ...`, so give each node its own
 `--metricsport`.
 
 A full mainnet node keeps every block unless you pass `--prune N` (N ≥ 550 MiB): plan for at
@@ -104,7 +105,8 @@ The method list and known differences from Core are in [docs/rpc.md](docs/rpc.md
 cabal test --test-show-details=direct
 ```
 
-builds and runs the eight test suites (see [docs/status.md](docs/status.md) for what they cover).
+builds and runs the 76 test suites in `haskoin.cabal` (75 standalone suites pass; see
+[docs/status.md](docs/status.md#test-suites) for what they cover and current counts).
 
 ```
 app/Main.hs              CLI, startup, sync driver

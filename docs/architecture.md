@@ -48,9 +48,10 @@ compatibility layer, double formatting, and declarations for the libzmq function
 ## Tests
 
 `test/Spec.hs` is the main hspec suite and imports the `*Spec.hs` files beside it. The other
-suites in `haskoin.cabal` are separate executables: Core's script and sighash vectors
+75 suites in `haskoin.cabal` are separate executables: Core's script and sighash vectors
 (`ScriptVectors.hs`, `SighashVectors.hs`, reading `resources/`), service-flag advertisement,
-parallel script checking, I/O-fault handling (`Gate6*.hs`), and two restart tests
-(`ReloadRewindTest.hs`, `ReconcileForwardTest.hs`). `test/regtest/core_parity.py` and
-`test/p2a_followups_core_parity.py` compare a running haskoin with a running Bitcoin Core on
-regtest; see [status.md](status.md).
+parallel script checking, I/O-fault handling (`Gate6*.hs`), restart tests
+(`ReloadRewindTest.hs`, `ReconcileForwardTest.hs`), and targeted regression suites for
+consensus, script, P2P, mempool, pruning, RPC and wallet behavior.
+`test/regtest/core_parity.py` and `test/p2a_followups_core_parity.py` compare a running
+haskoin with a running Bitcoin Core on regtest; see [status.md](status.md).
